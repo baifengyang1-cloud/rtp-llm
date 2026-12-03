@@ -335,6 +335,7 @@ class FrontendServer(object):
                 grpc_config=self.py_env_configs.grpc_config,
                 server_config=self.py_env_configs.server_config,
                 tokenizer=self._frontend_worker.tokenizer,
+                role_type=self.py_env_configs.role_config.role_type,
             )
             self.is_embedding = True
 
@@ -1682,6 +1683,12 @@ class FrontendServer(object):
             return ORJSONResponse(format_client_exception(e), status_code=500)
 
     def check_health(self):
+        if (
+            self.is_embedding
+            and self._embedding_endpoint is not None
+            and self._embedding_endpoint.has_remote_router()
+        ):
+            return self._embedding_endpoint.is_backend_ready(refresh=False)
         assert self._frontend_worker is not None
         return (
             self._frontend_worker.backend_rpc_server_visitor.is_backend_service_ready(

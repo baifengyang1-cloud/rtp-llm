@@ -12,12 +12,22 @@ import rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 as pb2
 import rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2_grpc as pb2_grpc
 from rtp_llm.async_decoder_engine.embedding.interface import EngineInputs, EngineOutputs
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
+from rtp_llm.embedding.embedding_router import EmbeddingRouter
 from rtp_llm.frontend.tokenizer_factory.tokenizers import BaseTokenizer
 from rtp_llm.models.downstream_modules.utils import create_custom_module
 from rtp_llm.ops import RoleType
 from rtp_llm.server.host_service import HostService, HostServiceArgs
 from rtp_llm.utils.grpc_host_channel_pool import GrpcHostChannelPool
 from rtp_llm.utils.grpc_util import trans_from_tensor
+
+_RETRYABLE_GRPC_CODES = frozenset(
+    {
+        grpc.StatusCode.UNAVAILABLE,
+        grpc.StatusCode.DEADLINE_EXCEEDED,
+        grpc.StatusCode.ABORTED,
+        grpc.StatusCode.UNKNOWN,
+    }
+)
 
 
 def tensor_pb_to_torch(tensor_pb) -> Optional[torch.Tensor]:
@@ -56,11 +66,12 @@ class EmbeddingEndpoint(object):
         grpc_config,
         server_config,
         tokenizer: BaseTokenizer,
+        role_type: Optional[RoleType] = None,
+        router: Optional[EmbeddingRouter] = None,
     ):
         self.renderer = create_custom_module(model_config, tokenizer).renderer
         # 创建到服务器的连接
         self.address = f"localhost:{server_config.embedding_rpc_server_port}"
-        logging.info(f"embedding endpoint connect to rpc addresses: {self.address}")
         self.options = []
         client_config = grpc_config.get_client_config()
         if client_config is not None:
@@ -68,6 +79,18 @@ class EmbeddingEndpoint(object):
                 self.options.append((key, value))
         host_args = HostServiceArgs.create_from_env()
         self.host_service = HostService(host_args)
+        self._router: Optional[EmbeddingRouter] = router
+        if self._router is None:
+            self._router = EmbeddingRouter.from_env()
+        if self._router is None and role_type == RoleType.FRONTEND:
+            self._router = EmbeddingRouter.from_host_service(self.host_service)
+        if self._router is not None:
+            logging.info(
+                "embedding endpoint using remote EmbeddingRouter: %s",
+                self._router.config,
+            )
+        else:
+            logging.info(f"embedding endpoint connect to rpc addresses: {self.address}")
         logging.info(f"embedding endpoint grpc options: {self.options}")
         # Reuse channels across requests: creating a new aio channel per request
         # leaks C-core resources over time and causes RSS growth.
@@ -75,8 +98,20 @@ class EmbeddingEndpoint(object):
             options=self.options, cleanup_interval=60
         )
 
+    def has_remote_router(self) -> bool:
+        return getattr(self, "_router", None) is not None
+
+    def is_backend_ready(self, refresh: bool = False) -> bool:
+        router = getattr(self, "_router", None)
+        if router is not None:
+            return router.has_available_host(refresh=refresh)
+        return True
+
     async def health_check(self) -> bool:
         """Liveness probe for the embedding backend over gRPC."""
+        router = getattr(self, "_router", None)
+        if router is not None:
+            return router.has_available_host(refresh=True)
         try:
             channel = await self._channel_pool.get(self.address)
             stub = pb2_grpc.EmbeddingRpcServiceStub(channel)
@@ -87,6 +122,8 @@ class EmbeddingEndpoint(object):
             return False
 
     async def start_profile(self, req: Any) -> Dict[str, Any]:
+        router = getattr(self, "_router", None)
+        target = None
         try:
             if isinstance(req, str):
                 req = json.loads(req)
@@ -99,13 +136,25 @@ class EmbeddingEndpoint(object):
                     req.get("enable_all_rank", req.get("all_tp", False))
                 ),
             )
-            channel = await self._channel_pool.get(self.address)
+            if router is not None:
+                target = router.acquire(refresh=True)
+                if target is None:
+                    return {
+                        "error": "Failed to start profile: no embedding backend available"
+                    }
+                address = target.address
+            else:
+                address = self.address
+            channel = await self._channel_pool.get(address)
             stub = pb2_grpc.EmbeddingRpcServiceStub(channel)
             await stub.StartProfile(request, timeout=3)
             return {"status": "ok"}
         except Exception as e:
             logging.error("Start embedding profile failed: %s", e)
             return {"error": f"Failed to start profile: {e}"}
+        finally:
+            if router is not None and target is not None:
+                router.release(target, success=True)
 
     async def close(self) -> None:
         await self._channel_pool.close()
@@ -170,6 +219,35 @@ class EmbeddingEndpoint(object):
         await self.generate_embeddings_grpc(input, output, profile_config)
         return output
 
+    @staticmethod
+    def _decode_embedding_response(response, input: EngineInputs, output: EngineOutputs):
+        if response.output_is_tensor:
+            tensor_pb = response.output_t
+            result = tensor_pb_to_torch(tensor_pb)
+        else:
+            result = []
+            for output_map_iter in response.output_map:
+                tensor_map = {}
+                for key, tensor_pb in output_map_iter.items():
+                    torch_tensor = tensor_pb_to_torch(tensor_pb)
+                    tensor_map[key] = torch_tensor
+                result.append(tensor_map)
+        output.outputs = result
+        output.input_length = input.input_length
+        return result
+
+    async def _invoke_embedding_rpc(
+        self,
+        address: str,
+        request,
+        timeout: Optional[float] = None,
+    ):
+        channel = await self._channel_pool.get(address)
+        stub = pb2_grpc.EmbeddingRpcServiceStub(channel)
+        if timeout is not None:
+            return await stub.embedding(request, timeout=timeout)
+        return await stub.embedding(request)
+
     async def generate_embeddings_grpc(
         self,
         input: EngineInputs,
@@ -177,8 +255,6 @@ class EmbeddingEndpoint(object):
         profile_config: Optional[Dict[str, Any]] = None,
     ):
         profile_config = profile_config or {}
-        channel = await self._channel_pool.get(self.address)
-        stub = pb2_grpc.EmbeddingRpcServiceStub(channel)
         multimodal_features = []
 
         vit_role_addr = ""
@@ -219,22 +295,62 @@ class EmbeddingEndpoint(object):
             profile_step=profile_config.get("profile_step", 1),
             profile_trace_name=profile_config.get("profile_trace_name", ""),
         )
-        try:
-            response = await stub.embedding(request)
-            if response.output_is_tensor:
-                tensor_pb = response.output_t
-                result = tensor_pb_to_torch(tensor_pb)
-            else:
-                result = []
-                for output_map_iter in response.output_map:
-                    tensor_map = {}
-                    for key, tensor_pb in output_map_iter.items():
-                        torch_tensor = tensor_pb_to_torch(tensor_pb)
-                        tensor_map[key] = torch_tensor
-                    result.append(tensor_map)
-            output.outputs = result
-            output.input_length = input.input_length
-            return result
-        except grpc.RpcError as e:
-            logging.warning(f"RPC failed: {e.code()}: {e.details()}")
-            raise
+
+        router = getattr(self, "_router", None)
+        if router is None:
+            try:
+                response = await self._invoke_embedding_rpc(self.address, request)
+                return self._decode_embedding_response(response, input, output)
+            except grpc.RpcError as e:
+                logging.warning(f"RPC failed: {e.code()}: {e.details()}")
+                raise
+
+        excluded = set()
+        last_error: Optional[BaseException] = None
+        max_attempts = router.retry_count + 1
+        for attempt in range(max_attempts):
+            target = router.acquire(exclude=excluded, refresh=(attempt > 0))
+            if target is None:
+                if last_error is not None:
+                    raise last_error
+                raise FtRuntimeException(
+                    ExceptionType.GET_HOST_FAILED,
+                    "No available embedding backend host",
+                )
+            excluded.add(target.address)
+            succeeded = False
+            transient_error = False
+            try:
+                response = await self._invoke_embedding_rpc(
+                    target.address, request, timeout=router.timeout_seconds
+                )
+                succeeded = True
+                return self._decode_embedding_response(response, input, output)
+            except grpc.RpcError as e:
+                code = e.code()
+                transient_error = code in _RETRYABLE_GRPC_CODES
+                logging.warning(
+                    "Embedding RPC failed on %s (group=%s, attempt=%d/%d): %s: %s",
+                    target.address,
+                    target.group,
+                    attempt + 1,
+                    max_attempts,
+                    code,
+                    e.details(),
+                )
+                last_error = e
+                if not transient_error or attempt + 1 >= max_attempts:
+                    raise
+            finally:
+                router.release(
+                    target,
+                    success=succeeded,
+                    transient_error=transient_error,
+                )
+
+        if last_error is not None:
+            raise last_error
+        raise FtRuntimeException(
+            ExceptionType.GET_HOST_FAILED,
+            "No available embedding backend host",
+        )

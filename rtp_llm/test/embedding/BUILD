@@ -7,3 +7,13 @@ py_test(
         "//rtp_llm:rtp_llm_lib",
     ],
 )
+
+py_test(
+    name = "test_embedding_router",
+    srcs = [
+        "test_embedding_router.py",
+    ],
+    deps = [
+        "//rtp_llm:rtp_llm_lib",
+    ],
+)
