@@ -121,14 +121,16 @@ def _make_vip_provider(domain: str, use_local: bool) -> HostPortProvider:
         static_hosts = tuple(_parse_local_host_ports(domain))
         return lambda refresh=False: static_hosts
 
-    from rtp_llm.server.host_service import VipServerWrapper
-
-    wrapper = VipServerWrapper(domain, use_local=False)
-
     def _get_hosts(refresh: bool = False) -> List[Tuple[str, int]]:
+        nonlocal wrapper
+        if wrapper is None:
+            from rtp_llm.server.host_service import VipServerWrapper
+
+            wrapper = VipServerWrapper(domain, use_local=False)
         raw_hosts = wrapper.get_hosts(refresh=refresh)
         return [(host.ip, int(host.port)) for host in raw_hosts]
 
+    wrapper: Any = None
     return _get_hosts
 
 
@@ -261,6 +263,7 @@ class EmbeddingRouter:
         *,
         clock: Callable[[], float] = time.monotonic,
         rng: Optional[random.Random] = None,
+        background_refresh: Optional[bool] = None,
     ) -> None:
         self.config = config
         self._clock = clock
@@ -282,15 +285,40 @@ class EmbeddingRouter:
         self._cooldown_until: Dict[str, float] = {}
         self._swrr_current: Dict[str, float] = {}
 
+        if background_refresh is None:
+            has_dynamic_vip = any(not g.use_local for g in config.groups)
+            self._background_refresh = (
+                providers is None
+                and clock is time.monotonic
+                and config.host_refresh_interval_s > 0
+                and has_dynamic_vip
+            )
+        else:
+            self._background_refresh = bool(background_refresh)
+
+        self._stop_event = threading.Event()
+        self._refresh_wakeup = threading.Event()
+        self._initial_refresh_done = threading.Event()
+        self._refresh_thread: Optional[threading.Thread] = None
+
+        if self._background_refresh:
+            self._refresh_thread = threading.Thread(
+                target=self._refresh_loop,
+                name="embedding-router-refresh",
+                daemon=True,
+            )
+            self._refresh_thread.start()
+
         logging.info(
             "Initialized EmbeddingRouter: strategy=%s groups=%d retry=%d "
-            "timeout_ms=%d cooldown_s=%.1f refresh_s=%.1f",
+            "timeout_ms=%d cooldown_s=%.1f refresh_s=%.1f bg_refresh=%s",
             config.strategy,
             len(config.groups),
             config.retry_count,
             config.timeout_ms,
             config.unhealthy_cooldown_s,
             config.host_refresh_interval_s,
+            self._background_refresh,
         )
 
     @classmethod
@@ -300,13 +328,19 @@ class EmbeddingRouter:
         *,
         clock: Callable[[], float] = time.monotonic,
         rng: Optional[random.Random] = None,
+        background_refresh: Optional[bool] = None,
     ) -> Optional["EmbeddingRouter"]:
         environ = os.environ if env is None else env
         raw_json = (environ.get(EMBEDDING_BACKEND_WEIGHTS_ENV) or "").strip()
         if not raw_json:
             return None
         config = parse_embedding_router_config(raw_json, env=environ)
-        return cls(config, clock=clock, rng=rng)
+        return cls(
+            config,
+            clock=clock,
+            rng=rng,
+            background_refresh=background_refresh,
+        )
 
     @classmethod
     def from_host_service(
@@ -316,6 +350,7 @@ class EmbeddingRouter:
         *,
         clock: Callable[[], float] = time.monotonic,
         rng: Optional[random.Random] = None,
+        background_refresh: Optional[bool] = None,
     ) -> Optional["EmbeddingRouter"]:
         """Fallback single-group router backed by HostService PDFUSION VIP."""
         if host_service is None:
@@ -384,7 +419,22 @@ class EmbeddingRouter:
         def _provider(refresh: bool = False) -> List[Tuple[str, int]]:
             return [(h.ip, int(h.port)) for h in pdfusion_vip.get_hosts(refresh=refresh)]
 
-        return cls(config, providers={"pdfusion": _provider}, clock=clock, rng=rng)
+        use_bg = (
+            background_refresh
+            if background_refresh is not None
+            else (
+                not group.use_local
+                and host_refresh_interval_s > 0
+                and clock is time.monotonic
+            )
+        )
+        return cls(
+            config,
+            providers={"pdfusion": _provider},
+            clock=clock,
+            rng=rng,
+            background_refresh=use_bg,
+        )
 
     @property
     def retry_count(self) -> int:
@@ -443,7 +493,72 @@ class EmbeddingRouter:
                 )
         return targets
 
+    def close(self) -> None:
+        if not self._background_refresh:
+            return
+        self._stop_event.set()
+        self._refresh_wakeup.set()
+        thread = self._refresh_thread
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=2.0)
+
+    def _refresh_once(self, *, force: bool = True) -> List[BackendTarget]:
+        discovered = self._discover_targets(refresh=force)
+        now = self._clock()
+        with self._lock:
+            if discovered or force:
+                self._cached_targets = discovered
+                self._last_refresh_at = now
+                active_addrs = {t.address for t in discovered}
+                for stale in list(self._swrr_current.keys()):
+                    if stale not in active_addrs:
+                        self._swrr_current.pop(stale, None)
+            elif not self._cached_targets:
+                self._last_refresh_at = now
+            return list(self._cached_targets)
+
+    def _refresh_loop(self) -> None:
+        try:
+            self._refresh_once(force=True)
+        except Exception as exc:
+            logging.warning("EmbeddingRouter initial background refresh failed: %s", exc)
+        finally:
+            self._initial_refresh_done.set()
+
+        interval = max(0.05, float(self.config.host_refresh_interval_s))
+        min_gap = min(1.0, interval)
+        while not self._stop_event.is_set():
+            self._refresh_wakeup.wait(timeout=interval)
+            if self._stop_event.is_set():
+                break
+            self._refresh_wakeup.clear()
+            elapsed = self._clock() - self._last_refresh_at
+            if elapsed < min_gap:
+                if self._stop_event.wait(timeout=min_gap - elapsed):
+                    break
+            try:
+                self._refresh_once(force=True)
+            except Exception as exc:
+                logging.warning("EmbeddingRouter background refresh failed: %s", exc)
+
     def get_targets(self, *, refresh: bool = False) -> List[BackendTarget]:
+        if self._background_refresh:
+            with self._lock:
+                if self._cached_targets or self._initial_refresh_done.is_set():
+                    if refresh and not self._cached_targets:
+                        self._refresh_wakeup.set()
+                    return list(self._cached_targets)
+            # Cold start only: wait briefly for the initial background discovery.
+            self._initial_refresh_done.wait(
+                timeout=min(2.0, max(0.2, self.config.host_refresh_interval_s))
+            )
+            with self._lock:
+                return list(self._cached_targets)
+
         now = self._clock()
         with self._lock:
             need_refresh = (
@@ -454,18 +569,7 @@ class EmbeddingRouter:
             if not need_refresh:
                 return list(self._cached_targets)
 
-        discovered = self._discover_targets(refresh=refresh)
-        with self._lock:
-            if discovered or refresh:
-                self._cached_targets = discovered
-                self._last_refresh_at = now
-                active_addrs = {t.address for t in discovered}
-                for stale in list(self._swrr_current.keys()):
-                    if stale not in active_addrs:
-                        self._swrr_current.pop(stale, None)
-            elif not self._cached_targets:
-                self._last_refresh_at = now
-            return list(self._cached_targets)
+        return self._refresh_once(force=refresh)
 
     def has_available_host(self, *, refresh: bool = False) -> bool:
         return bool(self.get_targets(refresh=refresh))
@@ -523,7 +627,10 @@ class EmbeddingRouter:
     ) -> Optional[BackendTarget]:
         targets = self.get_targets(refresh=refresh)
         if not targets and not refresh:
-            targets = self.get_targets(refresh=True)
+            if self._background_refresh:
+                self._refresh_wakeup.set()
+            else:
+                targets = self.get_targets(refresh=True)
         if not targets:
             return None
 

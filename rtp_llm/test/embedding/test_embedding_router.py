@@ -334,6 +334,94 @@ class TestEmbeddingRouterSelection(unittest.TestCase):
         assert router is not None
         self.assertTrue(router.has_available_host())
 
+    def test_background_refresh_never_blocks_acquire_or_health(self):
+        import threading
+        import time
+
+        slow_entered = threading.Event()
+        slow_release = threading.Event()
+        calls = {"slow": 0}
+
+        def fast_provider(refresh=False):
+            return [("10.0.0.1", 20000)]
+
+        def slow_empty_provider(refresh=False):
+            calls["slow"] += 1
+            if calls["slow"] >= 2:
+                slow_entered.set()
+                slow_release.wait(timeout=2.0)
+            return []
+
+        raw = json.dumps(
+            {
+                "host_refresh_interval_s": 0.05,
+                "groups": [
+                    {"name": "fast", "domain": "vip.fast", "weight": 2.35},
+                    {"name": "empty", "domain": "vip.empty", "weight": 1.0},
+                ],
+            }
+        )
+        router = EmbeddingRouter(
+            parse_embedding_router_config(raw, env={}),
+            providers={"fast": fast_provider, "empty": slow_empty_provider},
+            background_refresh=True,
+        )
+        try:
+            self.assertTrue(slow_entered.wait(timeout=2.0))
+            t0 = time.monotonic()
+            self.assertTrue(router.has_available_host(refresh=True))
+            target = router.acquire(refresh=True)
+            elapsed = time.monotonic() - t0
+            self.assertIsNotNone(target)
+            assert target is not None
+            self.assertEqual(target.address, "10.0.0.1:20007")
+            self.assertLess(elapsed, 0.1)
+            router.release(target, success=True)
+        finally:
+            slow_release.set()
+            router.close()
+
+    def test_background_refresh_updates_hosts_asynchronously(self):
+        import time
+
+        hosts_a = [("10.0.0.1", 20000)]
+        hosts_b = []
+
+        raw = json.dumps(
+            {
+                "host_refresh_interval_s": 0.05,
+                "groups": [
+                    {"name": "a", "domain": "vip.a", "weight": 1.0},
+                    {"name": "b", "domain": "vip.b", "weight": 2.0},
+                ],
+            }
+        )
+        router = EmbeddingRouter(
+            parse_embedding_router_config(raw, env={}),
+            providers={
+                "a": lambda refresh=False: list(hosts_a),
+                "b": lambda refresh=False: list(hosts_b),
+            },
+            background_refresh=True,
+        )
+        try:
+            self.assertEqual([t.address for t in router.get_targets()], ["10.0.0.1:20007"])
+            hosts_b.append(("10.0.0.2", 30000))
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                addrs = [t.address for t in router.get_targets()]
+                if len(addrs) == 2:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(
+                [t.address for t in router.get_targets()],
+                ["10.0.0.1:20007", "10.0.0.2:30007"],
+            )
+        finally:
+            router.close()
+            assert router._refresh_thread is not None
+            self.assertFalse(router._refresh_thread.is_alive())
+
 
 class TestEmbeddingEndpointRemoteRouting(unittest.IsolatedAsyncioTestCase):
     async def test_generate_embeddings_grpc_retries_on_unavailable(self):
