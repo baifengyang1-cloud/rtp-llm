@@ -60,6 +60,53 @@ class AutoWeightCalculatorTest {
     }
 
     @Test
+    void doesNotCreateBatchSizePositiveFeedbackOnHomogeneousGpus() {
+        EmbeddingWeightConfig cfg = new EmbeddingWeightConfig();
+        cfg.setWarmupSteps(5L);
+        cfg.setEwmaAlpha(0.3);
+        cfg.setMaxStepChangeRatio(0.25);
+        AutoWeightCalculator calculator = new AutoWeightCalculator(cfg);
+
+        WorkerStatus busyCard = discoveredWorker("ea119_MI308X", "10.0.0.1", 28930);
+        WorkerStatus idleCard = discoveredWorker("ea119_MI308X", "10.0.0.2", 28930);
+
+        // Simulate higher arrival batch (3 vs 1) with equal step latency (20ms) and mild queue
+        // buildup (1.2 vs 0) on busyCard: weight must shift AWAY from busyCard, never toward it.
+        EmbeddingWeightSnapshot underSkew = null;
+        for (int step = 1; step <= 25; step++) {
+            commitStep(busyCard, 20.0, step, 3L, 1L);
+            commitStep(idleCard, 20.0, step, 1L, 0L);
+            underSkew =
+                    calculator.compute(
+                            "engine_service", List.of(busyCard, idleCard), step * 1_000L);
+        }
+        Map<String, EmbeddingWeightTarget> skewed = indexByAddress(underSkew);
+        double wBusy = skewed.get("10.0.0.1:28937").weight();
+        double wIdle = skewed.get("10.0.0.2:28937").weight();
+        assertTrue(
+                wBusy < wIdle,
+                "busy card with larger batch and waiting queue must receive lower weight than idle"
+                        + " peer, got busy="
+                        + wBusy
+                        + ", idle="
+                        + wIdle);
+
+        // Even with 0 waiting on both cards and different batch sizes (3 vs 1), identical step
+        // latency must converge to 1.0 : 1.0 instead of 3 : 1.
+        EmbeddingWeightSnapshot balanced = null;
+        for (int step = 26; step <= 60; step++) {
+            commitStep(busyCard, 20.0, step, 3L, 0L);
+            commitStep(idleCard, 20.0, step, 1L, 0L);
+            balanced =
+                    calculator.compute(
+                            "engine_service", List.of(busyCard, idleCard), step * 1_000L);
+        }
+        Map<String, EmbeddingWeightTarget> converged = indexByAddress(balanced);
+        assertEquals(1.0, converged.get("10.0.0.1:28937").weight(), 0.02);
+        assertEquals(1.0, converged.get("10.0.0.2:28937").weight(), 0.02);
+    }
+
+    @Test
     void dampensThrottledCardWithQueueBackpressureAndRecoversWithFloor() {
         EmbeddingWeightConfig cfg = new EmbeddingWeightConfig();
         cfg.setWarmupSteps(3L);

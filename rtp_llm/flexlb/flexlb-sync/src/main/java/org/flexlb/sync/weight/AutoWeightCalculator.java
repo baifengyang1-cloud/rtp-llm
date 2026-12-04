@@ -5,7 +5,6 @@ import org.flexlb.dao.embedding.EmbeddingWeightSnapshot;
 import org.flexlb.dao.embedding.EmbeddingWeightTarget;
 import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.dao.master.WorkerStatus.EngineObservation;
-import org.flexlb.dao.master.WorkerStatus.StepMetrics;
 import org.flexlb.dao.master.WorkerStatus.TopologySnapshot;
 
 import java.util.ArrayList;
@@ -21,10 +20,11 @@ import java.util.Set;
 /**
  * Zero-manual-weight auto-weight calculator for heterogeneous Embedding worker fleets.
  *
- * <p>Uses pure execution throughput ({@code batchRequests / stepLatencyMs}) as the steady-state
- * hardware capacity anchor, applies mild queue-depth backpressure dampening, and guards stability
- * with EWMA smoothing, per-tick step-change clamping, minimum probe weight floors, warmup median
- * assignment, and idle freeze during zero-traffic windows.
+ * <p>Uses pure per-step execution speed ({@code 1 / stepLatencyMs}) as the steady-state hardware
+ * capacity anchor (avoiding arrival-driven batch-size positive feedback on under-saturated fleets),
+ * applies queue-depth backpressure dampening, and guards stability with EWMA smoothing, per-tick
+ * step-change clamping, minimum probe weight floors, warmup median assignment, and idle freeze
+ * during zero-traffic windows.
  */
 public final class AutoWeightCalculator {
     private static final double MATERIAL_WEIGHT_DELTA = 1e-3;
@@ -165,26 +165,25 @@ public final class AutoWeightCalculator {
 
         long iterateCount = obs.iterateCount();
         double stepLatencyMs = obs.stepLatencyMs();
-        if (iterateCount > acc.lastIterateCount && Double.isFinite(stepLatencyMs) && stepLatencyMs > 0.0) {
+        if (iterateCount > acc.lastIterateCount
+                && Double.isFinite(stepLatencyMs)
+                && stepLatencyMs > 0.0) {
             long stepDelta =
                     acc.lastIterateCount < 0L
                             ? iterateCount
                             : Math.max(1L, iterateCount - acc.lastIterateCount);
             double clampedMs = Math.max(stepLatencyMs, config.getMinStepLatencyMs());
-            StepMetrics stepMetrics = obs.lastStepMetrics();
-            long batchRequests =
-                    (stepMetrics != null && stepMetrics.prefillRequestCount() > 0L)
-                            ? stepMetrics.prefillRequestCount()
-                            : 1L;
-            double instantThroughput = (double) batchRequests / clampedMs;
+            // Use pure per-step execution speed (1 / stepLatencyMs) rather than
+            // batchRequests / stepLatencyMs to avoid arrival-driven batch-size positive feedback.
+            double instantStepSpeed = 1.0 / clampedMs;
             if (!acc.throughputInitialized) {
                 acc.ewmaExecMs = clampedMs;
-                acc.ewmaThroughput = instantThroughput;
+                acc.ewmaThroughput = instantStepSpeed;
                 acc.throughputInitialized = true;
             } else {
                 acc.ewmaExecMs = (1.0 - alpha) * acc.ewmaExecMs + alpha * clampedMs;
                 acc.ewmaThroughput =
-                        (1.0 - alpha) * acc.ewmaThroughput + alpha * instantThroughput;
+                        (1.0 - alpha) * acc.ewmaThroughput + alpha * instantStepSpeed;
             }
             acc.observedSteps += stepDelta;
             acc.lastIterateCount = iterateCount;

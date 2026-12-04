@@ -38,14 +38,18 @@ class ServiceDiscoveryConfigurationTest {
     void resolvesEmbeddingWorkerStatusPortOffsetDefaultsAndValidation() {
         EmbeddingWeightConfig standard = new EmbeddingWeightConfig();
         assertThat(standard.resolveDefaultWorkerStatusPortOffset()).isNull();
+        assertThat(standard.resolveAllowEmptyInitialHosts()).isFalse();
 
         EmbeddingWeightConfig pureEmbedding = new EmbeddingWeightConfig();
         pureEmbedding.setSkipCacheStatusPoll(true);
         assertThat(pureEmbedding.resolveDefaultWorkerStatusPortOffset()).isEqualTo(7);
+        assertThat(pureEmbedding.resolveAllowEmptyInitialHosts()).isTrue();
 
         EmbeddingWeightConfig explicitOverride = new EmbeddingWeightConfig();
         explicitOverride.setWorkerStatusPortOffset(9);
+        explicitOverride.setAllowEmptyInitialHosts(true);
         assertThat(explicitOverride.resolveDefaultWorkerStatusPortOffset()).isEqualTo(9);
+        assertThat(explicitOverride.resolveAllowEmptyInitialHosts()).isTrue();
 
         FlexlbConfig valid = new FlexlbConfig();
         valid.setEmbeddingWeight(explicitOverride);

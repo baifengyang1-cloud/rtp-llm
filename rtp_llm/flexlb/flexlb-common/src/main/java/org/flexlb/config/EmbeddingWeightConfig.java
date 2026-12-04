@@ -29,10 +29,10 @@ public final class EmbeddingWeightConfig {
     private double ewmaAlpha = 0.15;
 
     /** Multiplicative queue-depth dampening coefficient beta >= 0. */
-    private double queuePenaltyBeta = 0.25;
+    private double queuePenaltyBeta = 0.50;
 
     /** Waiting query length threshold below which no queue penalty is applied. */
-    private double queueThreshold = 1.0;
+    private double queueThreshold = 0.25;
 
     /** Maximum relative weight change allowed per refresh cycle (e.g. 0.15 = +/-15%). */
     private double maxStepChangeRatio = 0.15;
@@ -66,6 +66,15 @@ public final class EmbeddingWeightConfig {
     private Integer workerStatusPortOffset;
 
     /**
+     * Whether FlexLB may start up when one or more configured inference endpoints initially
+     * resolve to zero hosts (for example during cold start or when an IDC-wide master manages
+     * multiple inference deployments and one pool is temporarily scaled to 0). When {@code null},
+     * defaults to {@code true} for pure-embedding clusters ({@code enabled && skipCacheStatusPoll})
+     * and {@code false} for standard LLM clusters.
+     */
+    private Boolean allowEmptyInitialHosts;
+
+    /**
      * Resolves the default {@code workerStatusPort} offset relative to {@code httpPort}, or
      * {@code null} when discovery should keep its standard {@code grpcPort} default.
      */
@@ -77,5 +86,16 @@ public final class EmbeddingWeightConfig {
             return targetPortOffset;
         }
         return null;
+    }
+
+    /**
+     * Resolves whether {@code EngineAddressResolver} should allow endpoints with zero initial
+     * hosts during startup and pick them up dynamically via listeners and periodic refresh.
+     */
+    public boolean resolveAllowEmptyInitialHosts() {
+        if (allowEmptyInitialHosts != null) {
+            return allowEmptyInitialHosts;
+        }
+        return enabled && skipCacheStatusPoll;
     }
 }
