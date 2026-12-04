@@ -54,4 +54,28 @@ public final class EmbeddingWeightConfig {
      * embedding_rpc_server_port). Set to 0 to publish the discovered grpcPort verbatim.
      */
     private int targetPortOffset = 7;
+
+    /**
+     * Optional explicit port offset from discovered worker HTTP port to the gRPC port serving
+     * {@code RpcService::GetWorkerStatus}. When {@code null}, pure-embedding deployments
+     * ({@code enabled=true} and {@code skipCacheStatusPoll=true} with {@code targetPortOffset > 0})
+     * default to {@link #targetPortOffset}; standard deployments keep the discovery default
+     * ({@code grpcPort = httpPort + 1}). Explicit {@code worker_status_port} in
+     * {@code MODEL_SERVICE_CONFIG} always takes precedence.
+     */
+    private Integer workerStatusPortOffset;
+
+    /**
+     * Resolves the default {@code workerStatusPort} offset relative to {@code httpPort}, or
+     * {@code null} when discovery should keep its standard {@code grpcPort} default.
+     */
+    public Integer resolveDefaultWorkerStatusPortOffset() {
+        if (workerStatusPortOffset != null) {
+            return workerStatusPortOffset;
+        }
+        if (enabled && skipCacheStatusPoll && targetPortOffset > 0) {
+            return targetPortOffset;
+        }
+        return null;
+    }
 }

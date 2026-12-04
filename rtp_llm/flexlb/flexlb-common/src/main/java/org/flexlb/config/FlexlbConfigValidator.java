@@ -536,5 +536,12 @@ public final class FlexlbConfigValidator {
                 "embeddingWeight.minStepLatencyMs",
                 "must be finite and positive");
         nonNegative(cfg.getTargetPortOffset(), "embeddingWeight.targetPortOffset");
+        if (cfg.getWorkerStatusPortOffset() != null) {
+            require(
+                    cfg.getWorkerStatusPortOffset() >= 0
+                            && cfg.getWorkerStatusPortOffset() <= 65535,
+                    "embeddingWeight.workerStatusPortOffset",
+                    "must be in [0, 65535]");
+        }
     }
 }
