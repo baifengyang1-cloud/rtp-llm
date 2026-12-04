@@ -422,7 +422,7 @@ class MasterClient:
                     for i in input.mm_inputs
                     if i.mm_preprocess_config.mm_timeout_ms > 0
                 ),
-                default=120000,
+                default=10000,
             )
         limits = [configured_timeout]
         for name in ("ttft_timeout_ms", "timeout_ms"):

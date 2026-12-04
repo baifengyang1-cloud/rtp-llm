@@ -548,7 +548,7 @@ class MMWorkItem:
     def __init__(
         self,
         mm_inputs: List[MultimodalInput],
-        mm_timeout_ms: Optional[int] = 120000,
+        mm_timeout_ms: Optional[int] = VitConfig.DEFAULT_MM_TIMEOUT_MS,
         embedding_cache: Optional[MMEmbeddingCache] = None,
         cache_claim: Optional[Tuple[str, MMEmbeddingCacheEntry, str]] = None,
         defer_cache_complete: bool = False,
@@ -822,30 +822,45 @@ class MMProcessEngine:
         self._greennet_loop_thread: Optional[threading.Thread] = None
         self._greennet_loop_lock = threading.Lock()
         self._greennet_timeout_s = (
-            float(getattr(self.vit_config, "mm_timeout_ms", 120000) or 120000) / 1000.0
+            float(
+                getattr(
+                    self.vit_config,
+                    "mm_timeout_ms",
+                    VitConfig.DEFAULT_MM_TIMEOUT_MS,
+                )
+                or VitConfig.DEFAULT_MM_TIMEOUT_MS
+            )
+            / 1000.0
         )
 
         self._image_downloads = None
-        io_limit = int(os.environ.get("VIT_IMAGE_DOWNLOAD_CONCURRENCY", "0"))
+        raw_io_limit = os.environ.get("VIT_IMAGE_DOWNLOAD_CONCURRENCY")
+        io_limit = int(raw_io_limit) if raw_io_limit is not None else 64
         if (
             io_limit
             and vit_config.use_local_preprocess
             and not self._greennet_enabled()
         ):
-            from internal_source.rtp_llm.utils.image_downloads import ImageDownloads
+            try:
+                from internal_source.rtp_llm.utils.image_downloads import ImageDownloads
+            except ImportError:
+                if raw_io_limit is not None:
+                    raise
+                ImageDownloads = None
 
-            self._download_budget = (
-                int(os.getenv("VIT_IMAGE_DOWNLOAD_TIMEOUT_MS", "650")) / 1000
-            )
-            self._compute_reserve = (
-                int(os.getenv("VIT_IMAGE_COMPUTE_RESERVE_MS", "50")) / 1000
-            )
-            if self._download_budget <= 0 or self._compute_reserve < 0:
-                raise ValueError("Invalid ViT download budget or compute reserve")
-            per_host = int(
-                os.getenv("VIT_IMAGE_DOWNLOAD_PER_HOST", str(min(16, io_limit)))
-            )
-            self._image_downloads = ImageDownloads(io_limit, per_host)
+            if ImageDownloads is not None:
+                self._download_budget = (
+                    int(os.getenv("VIT_IMAGE_DOWNLOAD_TIMEOUT_MS", "5000")) / 1000
+                )
+                self._compute_reserve = (
+                    int(os.getenv("VIT_IMAGE_COMPUTE_RESERVE_MS", "50")) / 1000
+                )
+                if self._download_budget <= 0 or self._compute_reserve < 0:
+                    raise ValueError("Invalid ViT download budget or compute reserve")
+                per_host = int(
+                    os.getenv("VIT_IMAGE_DOWNLOAD_PER_HOST", str(min(32, io_limit)))
+                )
+                self._image_downloads = ImageDownloads(io_limit, per_host)
 
     def inc_query_num(self) -> None:
         """Increment the query counter."""
@@ -1455,7 +1470,7 @@ class MMProcessEngine:
     def get_embedding_result(
         self,
         mm_inputs: List[MultimodalInput],
-        timeout_ms: int = 120000,
+        timeout_ms: int = VitConfig.DEFAULT_MM_TIMEOUT_MS,
         request_id: int = 0,
         cancellation_event: Optional[threading.Event] = None,
         hashes_only: bool = False,

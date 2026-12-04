@@ -552,7 +552,7 @@ class MMScheduler:
         work_items = req.work_items
         self._build_chunks(req)
 
-        # mm_timeout_ms is normally a positive int (server default 120000), but
+        # mm_timeout_ms is normally a positive int (server default 10000), but
         # guard against an unset/None/non-positive value so max()/division can't
         # raise — fall back to the default rather than wait unbounded.
         positive_timeouts = [

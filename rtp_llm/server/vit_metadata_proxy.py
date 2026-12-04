@@ -19,7 +19,7 @@ class MMCacheMetadataRequest(BaseModel):
     keys: List[str] = Field(max_length=256)
     inputs: Optional[List[Dict[str, Any]]] = Field(default=None, max_length=256)
     request_id: int = 0
-    timeout_ms: int = Field(default=120000, gt=0)
+    timeout_ms: int = Field(default=10000, gt=0)
 
 
 @dataclass

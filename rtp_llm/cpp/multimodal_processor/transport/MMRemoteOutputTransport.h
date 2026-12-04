@@ -17,8 +17,8 @@
 
 namespace rtp_llm {
 
-// Keep the direct client and ViT proxy defaults aligned: 120s worker budget plus 5s margin.
-constexpr int64_t kDefaultVitRpcTimeoutMs = 125 * 1000;
+// Keep the direct client and ViT proxy defaults aligned: 10s worker budget plus 5s margin.
+constexpr int64_t kDefaultVitRpcTimeoutMs = 15 * 1000;
 constexpr int64_t kVitRpcTimeoutMarginMs  = 5 * 1000;
 
 inline constexpr const char* kMetricSourceInferenceClient = "inference_client";

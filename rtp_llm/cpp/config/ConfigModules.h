@@ -387,7 +387,7 @@ struct MMTransportConfig {
     MMControlConfig control;
     RdmaConfig      rdma;
     // LLM-to-ViT RPC budget when no request input sets mm_timeout_ms.
-    int64_t default_rpc_timeout_ms = 125 * 1000;
+    int64_t default_rpc_timeout_ms = 15 * 1000;
     // Let the ViT worker return its structured timeout before the client deadline.
     int64_t rpc_timeout_margin_ms = 5 * 1000;
 };
