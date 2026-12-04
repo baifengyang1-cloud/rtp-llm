@@ -88,9 +88,10 @@ class EmbeddingEndpoint(object):
         )
         self.master_router: Optional[EmbeddingMasterRouter] = None
         if EmbeddingMasterRouterConfig.should_enable(self.host_service):
-            router_cfg = EmbeddingMasterRouterConfig.from_env(
-                model_name=str(getattr(model_config, "model_name", "") or "")
-            )
+            # Do not default ?model= to model_config.model_name: FlexLB Master uses
+            # MODEL_SERVICE_CONFIG's route suffix (e.g. "engine_service") as snapshot.model,
+            # so only pass ?model= when EMBEDDING_MASTER_MODEL_NAME is explicitly configured.
+            router_cfg = EmbeddingMasterRouterConfig.from_env()
             self.master_router = EmbeddingMasterRouter(
                 config=router_cfg,
                 host_service=self.host_service,

@@ -245,9 +245,36 @@ class TestEmbeddingMasterClient(unittest.TestCase):
             os.environ, {"EMBEDDING_MASTER_ADDR": "10.0.0.1:7001"}, clear=True
         ):
             self.assertTrue(EmbeddingMasterRouterConfig.should_enable(None))
+            default_cfg = EmbeddingMasterRouterConfig.from_env()
+            self.assertEqual(default_cfg.master_addrs, ("http://10.0.0.1:7001",))
+            self.assertEqual(default_cfg.model_name, "")
+            default_router = EmbeddingMasterRouter(
+                config=default_cfg, start_background=False
+            )
+            self.assertEqual(
+                default_router._build_snapshot_url("http://10.0.0.1:7001", 0),
+                "http://10.0.0.1:7001/rtp_llm/embedding/weight_snapshot",
+            )
             cfg = EmbeddingMasterRouterConfig.from_env("my_model")
-            self.assertEqual(cfg.master_addrs, ("http://10.0.0.1:7001",))
             self.assertEqual(cfg.model_name, "my_model")
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "EMBEDDING_MASTER_ADDR": "10.0.0.1:7001",
+                "EMBEDDING_MASTER_MODEL_NAME": "engine_service",
+            },
+            clear=True,
+        ):
+            explicit_cfg = EmbeddingMasterRouterConfig.from_env()
+            self.assertEqual(explicit_cfg.model_name, "engine_service")
+            explicit_router = EmbeddingMasterRouter(
+                config=explicit_cfg, start_background=False
+            )
+            self.assertEqual(
+                explicit_router._build_snapshot_url("http://10.0.0.1:7001", 0),
+                "http://10.0.0.1:7001/rtp_llm/embedding/weight_snapshot?model=engine_service",
+            )
 
         with mock.patch.dict(
             os.environ, {"EMBEDDING_USE_MASTER_BALANCE": "1"}, clear=True
