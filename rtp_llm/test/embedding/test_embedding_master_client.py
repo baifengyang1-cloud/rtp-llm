@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import random
 import time
 import unittest
 import urllib.error
@@ -225,17 +226,77 @@ class TestEmbeddingMasterClient(unittest.TestCase):
         )
         router.refresh_once()
 
-        self.assertEqual(router.select_target().address, "a:29437")
+        self.assertIn(router.select_target().address, {"a:29437", "b:29437"})
         router.mark_failure("a:29437")
-        # During cooldown, traffic shifts to b.
-        self.assertEqual(router.select_target().address, "b:29437")
+        # During cooldown, traffic shifts exclusively to b.
+        for _ in range(20):
+            self.assertEqual(router.select_target().address, "b:29437")
         # Even if both fail, selection falls back to pool instead of returning None.
         router.mark_failure("b:29437")
         self.assertIsNotNone(router.select_target())
 
-        # After cooldown expires, a is selected again due to higher weight.
+        # After cooldown expires, a recovers and receives ~75% of idle selections.
         clock.advance(6.0)
-        self.assertEqual(router.select_target().address, "a:29437")
+        with mock.patch(
+            "rtp_llm.embedding.embedding_master_client.random", random.Random(42)
+        ):
+            counts = Counter(router.select_target().address for _ in range(400))
+        self.assertGreater(counts["a:29437"], counts["b:29437"])
+        self.assertAlmostEqual(counts["a:29437"] / 400.0, 0.75, delta=0.06)
+
+    def test_idle_weighted_random_avoids_low_qps_bias_and_keeps_busy_least_inflight(
+        self,
+    ):
+        clock = _FakeClock()
+
+        def fetcher(url, timeout_s):
+            return (
+                200,
+                {
+                    "model": "m",
+                    "version": 1,
+                    "generated_at_ms": 1000,
+                    "ttl_ms": 15000,
+                    "targets": [
+                        {"address": "a:29437", "weight": 1.0431},
+                        {"address": "b:29437", "weight": 0.9569},
+                    ],
+                },
+            )
+
+        router = EmbeddingMasterRouter(
+            config=EmbeddingMasterRouterConfig(master_addrs=("http://127.0.0.1:7001",)),
+            fetcher=fetcher,
+            clock=clock,
+            start_background=False,
+        )
+        self.assertTrue(router.refresh_once())
+
+        # Low-QPS / idle pool (inflight == 0 on all targets): traffic is distributed
+        # proportionally to weight instead of deterministically picking the heavier node.
+        with mock.patch(
+            "rtp_llm.embedding.embedding_master_client.random", random.Random(12345)
+        ):
+            counts = Counter(router.select_target().address for _ in range(4000))
+        self.assertAlmostEqual(
+            counts["a:29437"] / 4000.0, 1.0431 / 2.0, delta=0.02
+        )
+        self.assertAlmostEqual(
+            counts["b:29437"] / 4000.0, 0.9569 / 2.0, delta=0.02
+        )
+
+        # Saturated pool (inflight >= 1 on all targets): strict weighted least-inflight.
+        router.acquire("a:29437")
+        router.acquire("b:29437")
+        for _ in range(10):
+            self.assertEqual(router.select_target().address, "a:29437")
+        # Once a has higher inflight/weight score than b, b is chosen deterministically.
+        router.acquire("a:29437")
+        for _ in range(10):
+            self.assertEqual(router.select_target().address, "b:29437")
+        router.release("a:29437")
+        router.release("a:29437")
+        router.release("b:29437")
 
     def test_should_enable_env_controls(self):
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -361,7 +422,10 @@ class TestEmbeddingMasterClient(unittest.TestCase):
                     time.sleep(0.02)
                 self.assertGreaterEqual(len(hits), 2)
                 self.assertIn("since_version=5", hits[1])
-                self.assertEqual(router.select_target().address, "10.0.0.1:29437")
+                self.assertIn(
+                    router.select_target().address,
+                    {"10.0.0.1:29437", "10.0.0.2:29437"},
+                )
             finally:
                 if router is not None:
                     router.close()

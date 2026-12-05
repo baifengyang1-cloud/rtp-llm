@@ -376,6 +376,17 @@ class EmbeddingMasterRouter:
             ]
             pool = healthy if healthy else candidates
 
+            # Under low concurrency (especially across independent frontend workers),
+            # deterministic min((inflight + 1) / weight) always picks the single
+            # highest-weight idle target. Sample idle targets proportionally to
+            # weight so low-QPS traffic matches Master auto-weights smoothly, while
+            # saturated pools still use strict weighted least-inflight.
+            idle = [t for t in pool if self._inflight.get(t.address, 0) == 0]
+            if idle:
+                if len(idle) == 1:
+                    return idle[0]
+                return random.choices(idle, weights=[t.weight for t in idle], k=1)[0]
+
             best_score: Optional[float] = None
             tied: List[WeightedBackendTarget] = []
             for target in pool:
