@@ -67,6 +67,14 @@ public final class RoutingConfig {
         /** Minimum reusable-prefix percentage required before affinity applies. */
         private double minPrefixHitPercent = 5;
 
+        /**
+         * Minimum extra cache-hit tokens over the shortest-TTFT baseline required before affinity
+         * applies. Useful when every worker caches a shared static prefix (for example a system
+         * prompt) and affinity should only trigger on meaningful multi-turn incremental hits.
+         * Zero disables the threshold.
+         */
+        private long minExtraHitTokens;
+
         /** Credit applied to remote-source cache matches when estimating effective hit tokens. */
         private double remoteDiscount = 0.2;
 

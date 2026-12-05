@@ -320,6 +320,18 @@ public class PrefillEndpoint extends WorkerEndpoint {
         return prefillState.observedRequestCount();
     }
 
+    /**
+     * Snapshot of outstanding uncached tokens across locally owned requests plus engine-reported
+     * tasks not tracked locally.
+     */
+    public long outstandingUncachedTokens() {
+        WorkerStatus status = getStatus();
+        WorkerStatus.EngineObservation engine =
+                status == null ? null : status.committedEngineObservation();
+        return prefillState.outstandingUncachedTokens(
+                engine == null ? Map.of() : engine.runningTaskList());
+    }
+
     public int getInflightBatchCount() {
         PrefillState.Stats stats = prefillState.stats();
         return stats.batchCount();

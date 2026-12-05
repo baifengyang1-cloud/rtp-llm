@@ -701,6 +701,31 @@ class ConfigServiceTest {
         assertInvalid(
                 "{\"router\":{\"roles\":{\"prefill\":{\"cacheAffinity\":{\"minPrefixHitPercent\":100.1}}}}}",
                 "minPrefixHitPercent");
+        assertInvalid(
+                "{\"router\":{\"roles\":{\"prefill\":{\"cacheAffinity\":{\"minExtraHitTokens\":-1}}}}}",
+                "minExtraHitTokens");
+        assertInvalid(
+                "{\"router\":{\"roles\":{\"prefill\":{\"cacheAffinity\":{\"maxOutstandingUncachedTokens\":-1}}}}}",
+                "maxOutstandingUncachedTokens");
+        FlexlbConfig validAffinity =
+                ConfigTestFixtures.parse(
+                        "{\"router\":{\"roles\":{\"prefill\":{\"cacheAffinity\":{\"maxExtraTtftMs\":300,\"minPrefixHitPercent\":5,\"minExtraHitTokens\":1024,\"maxOutstandingUncachedTokens\":24000}}}}}");
+        assertEquals(
+                1024L,
+                validAffinity
+                        .getRouter()
+                        .getRoles()
+                        .getPrefill()
+                        .getCacheAffinity()
+                        .getMinExtraHitTokens());
+        assertEquals(
+                24000L,
+                validAffinity
+                        .getRouter()
+                        .getRoles()
+                        .getPrefill()
+                        .getCacheAffinity()
+                        .getMaxOutstandingUncachedTokens());
         FlexlbConfig config = ConfigTestFixtures.parse("{}");
         for (double invalid :
                 new double[] {Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {

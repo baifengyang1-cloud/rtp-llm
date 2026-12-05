@@ -17,6 +17,7 @@ final class PrefillCandidateSet {
     private long[] incomingPrefillMs = new long[0];
     private long[] cacheHitTokens = new long[0];
     private long[] routingCacheMatchTokens = new long[0];
+    private long[] outstandingUncachedTokens = new long[0];
     private long[] ownershipVersions = new long[0];
 
     private int size;
@@ -41,16 +42,33 @@ final class PrefillCandidateSet {
             PrefillEndpoint endpoint,
             RouteProjection.CandidateView candidate,
             long ownershipVersion) {
+        addCandidate(
+                address,
+                endpoint,
+                candidate,
+                candidate.projectedTtftMsValue(),
+                0L,
+                ownershipVersion);
+    }
+
+    void addCandidate(
+            String address,
+            PrefillEndpoint endpoint,
+            RouteProjection.CandidateView candidate,
+            long effectiveProjectedTtftMs,
+            long outstandingUncachedTokensValue,
+            long ownershipVersion) {
         if (!candidate.selectable() && !candidate.engineWorkUnmodeled()) {
             throw new IllegalArgumentException("candidate requires available capacity");
         }
         ensureCapacity(size + 1);
         endpointAddresses[size] = address;
         endpoints[size] = endpoint;
-        projectedTtftMs[size] = candidate.projectedTtftMsValue();
+        projectedTtftMs[size] = effectiveProjectedTtftMs;
         incomingPrefillMs[size] = candidate.incomingPrefillMs();
         cacheHitTokens[size] = candidate.cacheHitTokens();
         routingCacheMatchTokens[size] = candidate.routingCacheMatchTokens();
+        outstandingUncachedTokens[size] = Math.max(0L, outstandingUncachedTokensValue);
         ownershipVersions[size] = ownershipVersion;
         hasKnownTtft |= projectedTtftMs[size] >= 0L;
         minimumTtftRank = Math.min(minimumTtftRank, ttftRank(size));
@@ -88,6 +106,10 @@ final class PrefillCandidateSet {
         return routingCacheMatchTokens[index];
     }
 
+    long outstandingUncachedTokens(int index) {
+        return outstandingUncachedTokens[index];
+    }
+
     long ownershipVersion(int index) {
         return ownershipVersions[index];
     }
@@ -108,6 +130,7 @@ final class PrefillCandidateSet {
         incomingPrefillMs = Arrays.copyOf(incomingPrefillMs, capacity);
         cacheHitTokens = Arrays.copyOf(cacheHitTokens, capacity);
         routingCacheMatchTokens = Arrays.copyOf(routingCacheMatchTokens, capacity);
+        outstandingUncachedTokens = Arrays.copyOf(outstandingUncachedTokens, capacity);
         ownershipVersions = Arrays.copyOf(ownershipVersions, capacity);
     }
 }

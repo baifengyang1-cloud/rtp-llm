@@ -305,11 +305,17 @@ public final class FlexlbConfigValidator {
                     0,
                     RoutingConfig.PERCENTAGE_SCALE,
                     "router.roles.prefill.cacheAffinity.minPrefixHitPercent");
+            nonNegative(
+                    affinity.getMinExtraHitTokens(),
+                    "router.roles.prefill.cacheAffinity.minExtraHitTokens");
             range(
                     affinity.getRemoteDiscount(),
                     0,
                     1,
                     "router.roles.prefill.cacheAffinity.remoteDiscount");
+            nonNegative(
+                    affinity.getMaxOutstandingUncachedTokens(),
+                    "router.roles.prefill.cacheAffinity.maxOutstandingUncachedTokens");
         }
 
         require(routing.getRoles().getDecode() != null, "router.roles.decode", "is required");

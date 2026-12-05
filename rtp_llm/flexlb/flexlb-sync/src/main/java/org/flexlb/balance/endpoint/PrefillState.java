@@ -773,6 +773,43 @@ public final class PrefillState {
         }
     }
 
+    /**
+     * Snapshot of outstanding uncached tokens across locally owned requests plus engine-reported
+     * tasks not tracked locally (for example, routed by a peer Master in active-active mode).
+     */
+    public long outstandingUncachedTokens(
+            Map<String, WorkerStatus.TaskObservation> activeEngineTasks) {
+        lock.lock();
+        try {
+            long total = 0L;
+            for (RequestEntry entry : requests.values()) {
+                ScheduledRequest item =
+                        entry.activeItem != null ? entry.activeItem : entry.committedItem;
+                if (item == null) {
+                    continue;
+                }
+                long uncached = Math.max(0L, item.seqLen() - Math.max(0L, item.hitCache()));
+                total = saturatedAdd(total, uncached);
+            }
+            if (activeEngineTasks != null && !activeEngineTasks.isEmpty()) {
+                for (WorkerStatus.TaskObservation task : activeEngineTasks.values()) {
+                    if (task == null
+                            || task.isPriorityCancelOverlayOnly()
+                            || requests.containsKey(task.requestId())
+                            || task.inputLength() <= 0L) {
+                        continue;
+                    }
+                    long hit = Math.max(0L, Math.min(task.inputLength(), task.prefixLength()));
+                    long uncached = Math.max(0L, task.inputLength() - hit);
+                    total = saturatedAdd(total, uncached);
+                }
+            }
+            return total;
+        } finally {
+            lock.unlock();
+        }
+    }
+
     public Snapshot snapshotUnderLock() {
         requireLock();
         long nowMs = clock.getAsLong();

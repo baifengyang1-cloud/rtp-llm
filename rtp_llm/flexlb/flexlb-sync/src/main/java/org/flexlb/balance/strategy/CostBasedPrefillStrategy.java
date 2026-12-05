@@ -4,8 +4,11 @@ import org.flexlb.balance.PlacementResult;
 import org.flexlb.balance.endpoint.EndpointRegistry;
 import org.flexlb.balance.endpoint.PrefillEndpoint;
 import org.flexlb.balance.endpoint.WorkerEndpoint;
+import org.flexlb.balance.planner.GroupPlanner;
+import org.flexlb.balance.prediction.PrefillPredictionBoundary;
 import org.flexlb.balance.prediction.PrefillTimePredictor;
 import org.flexlb.balance.projection.RouteProjection;
+import org.flexlb.balance.projection.WorkSnapshot;
 import org.flexlb.cache.domain.CacheMatchQuery;
 import org.flexlb.cache.domain.CacheMatchResult;
 import org.flexlb.cache.domain.CacheMatchSource;
@@ -242,6 +245,9 @@ public class CostBasedPrefillStrategy {
         if (cacheAffinity != null && survivors.hasKnownTtft) {
             long referenceHitTokens = 0L;
             long maxHitTokens = survivors.maximumCacheHit;
+            long minExtraHitTokens = Math.max(0L, cacheAffinity.getMinExtraHitTokens());
+            long maxOutstandingUncachedTokens =
+                    Math.max(0L, cacheAffinity.getMaxOutstandingUncachedTokens());
             affinityCutoffMs =
                     saturatingAdd(
                             minProjectedTtftMs, Math.max(0L, cacheAffinity.getMaxExtraTtftMs()));
@@ -253,10 +259,13 @@ public class CostBasedPrefillStrategy {
             }
             if (maxHitTokens > referenceHitTokens) {
                 boolean minimumHitRateMet = false;
+                boolean withinOutstandingGuard = false;
                 double minimumHitRate = normalizedHitRate(cacheAffinity.getMinPrefixHitPercent());
                 for (int i = 0; i < survivors.size(); i++) {
                     long hitTokens = survivors.cacheHit(i);
-                    if (hitTokens <= referenceHitTokens
+                    long extraHitTokens = hitTokens - referenceHitTokens;
+                    if (extraHitTokens <= 0L
+                            || minExtraHitTokens > 0L && extraHitTokens < minExtraHitTokens
                             || minimumHitRate > 0.0
                                     && (seqLen <= 0L
                                             || hitTokens * RoutingConfig.PERCENTAGE_SCALE / seqLen
@@ -264,6 +273,16 @@ public class CostBasedPrefillStrategy {
                         continue;
                     }
                     minimumHitRateMet = true;
+                    if (maxOutstandingUncachedTokens > 0L) {
+                        long incomingUncached = Math.max(0L, seqLen - hitTokens);
+                        long projectedUncached =
+                                saturatingAdd(
+                                        survivors.outstandingUncachedTokens(i), incomingUncached);
+                        if (projectedUncached > maxOutstandingUncachedTokens) {
+                            continue;
+                        }
+                    }
+                    withinOutstandingGuard = true;
                     if (survivors.projectedTtftMs(i) >= 0L
                             && survivors.ttftRank(i) <= affinityCutoffMs) {
                         preferredCandidates.set(i);
@@ -272,7 +291,11 @@ public class CostBasedPrefillStrategy {
                 affinityReason =
                         !preferredCandidates.isEmpty()
                                 ? "CACHE_LEADER"
-                                : minimumHitRateMet ? "OVER_CAP" : "LOW_CACHE_HIT";
+                                : !minimumHitRateMet
+                                        ? "LOW_CACHE_HIT"
+                                        : withinOutstandingGuard
+                                                ? "OVER_CAP"
+                                                : "OVER_OUTSTANDING_GUARD";
             }
         }
 
@@ -508,6 +531,10 @@ public class CostBasedPrefillStrategy {
         candidates.reset(eligibleSize);
         long planningAtMs = System.currentTimeMillis();
         RouteProjection.Session projectionSession = RouteProjection.session();
+        RoutingConfig.CacheAffinityConfig cacheAffinity =
+                balanceContext.getConfig().getRouter().getRoles().getPrefill().getCacheAffinity();
+        boolean trackOutstandingUncached =
+                cacheAffinity != null && cacheAffinity.getMaxOutstandingUncachedTokens() > 0L;
 
         // Use one endpoint snapshot for both service prediction and decision-group planning.
         for (int i = 0; i < discovery.candidates().size(); i++) {
@@ -520,6 +547,8 @@ public class CostBasedPrefillStrategy {
             long routingCacheMatchTokens = cacheMatch.routingHitTokens();
             RouteProjection.Inputs projectionInputs = ep.captureRouteProjectionInputs();
             PrefillTimePredictor predictor = ep.getPredictor();
+            PrefillTimePredictor.Evaluator evaluator =
+                    predictor == null ? null : predictor.evaluator();
             RouteProjection.CandidateView projection =
                     projectionSession.projectView(
                             projectionInputs,
@@ -533,7 +562,7 @@ public class CostBasedPrefillStrategy {
                             request.getSeqLen(),
                             cacheHit,
                             routingCacheMatchTokens,
-                            predictor == null ? null : predictor.evaluator(),
+                            evaluator,
                             ep.deliveryProjection(),
                             planningAtMs);
             if (!projection.selectable() && !projection.engineWorkUnmodeled()) {
@@ -548,8 +577,18 @@ public class CostBasedPrefillStrategy {
                 continue;
             }
 
+            long effectiveProjectedTtftMs =
+                    resolveEffectiveProjectedTtftMs(
+                            ep, projectionInputs, projection, evaluator, planningAtMs);
+            long candidateOutstandingUncached =
+                    trackOutstandingUncached ? ep.outstandingUncachedTokens() : 0L;
             candidates.addCandidate(
-                    endpointAddress, ep, projection, projectionInputs.ownershipVersion());
+                    endpointAddress,
+                    ep,
+                    projection,
+                    effectiveProjectedTtftMs,
+                    candidateOutstandingUncached,
+                    projectionInputs.ownershipVersion());
             if (Logger.isTraceEnabled()) {
                 Logger.trace(
                         "Prefill projection - ip: "
@@ -561,11 +600,97 @@ public class CostBasedPrefillStrategy {
                                 + ", hitCache: "
                                 + cacheHit
                                 + ", ttftMs: "
-                                + projection.projectedTtftMsValue());
+                                + effectiveProjectedTtftMs);
             }
         }
 
         return candidates;
+    }
+
+    /**
+     * Estimates projected TTFT when the only unmodeled work on an endpoint consists of foreign
+     * engine tasks (for example, requests routed by a peer Master in active-active deployments)
+     * whose token counts are reported in {@code runningTaskList}. Falls back to {@code UNKNOWN}
+     * whenever any foreign task lacks token demand or any batch lacks a duration estimate.
+     */
+    private static long resolveEffectiveProjectedTtftMs(
+            PrefillEndpoint ep,
+            RouteProjection.Inputs projectionInputs,
+            RouteProjection.CandidateView projection,
+            PrefillTimePredictor.Evaluator evaluator,
+            long planningAtMs) {
+        long projectedTtftMs = projection.projectedTtftMsValue();
+        if (projectedTtftMs >= 0L
+                || !projection.engineWorkUnmodeled()
+                || evaluator == null
+                || projectionInputs == null
+                || projectionInputs.work() == null) {
+            return projectedTtftMs;
+        }
+        WorkSnapshot work = projectionInputs.work();
+        long unknownCount = work.unknownRequestCount();
+        if (unknownCount <= 0L) {
+            return projectedTtftMs;
+        }
+        for (WorkSnapshot.BatchWork batch : work.batches()) {
+            if (batch.remainingWorkMs().isEmpty()) {
+                return projectedTtftMs;
+            }
+        }
+        WorkerStatus status = ep.getStatus();
+        WorkerStatus.EngineObservation engine =
+                status == null ? null : status.committedEngineObservation();
+        if (engine == null || engine.runningTaskList().isEmpty()) {
+            return projectedTtftMs;
+        }
+        long foreignWorkMs = 0L;
+        long modeledForeignTasks = 0L;
+        for (WorkerStatus.TaskObservation task : engine.runningTaskList().values()) {
+            if (task == null
+                    || task.isPriorityCancelOverlayOnly()
+                    || work.containsRequest(task.requestId())) {
+                continue;
+            }
+            long inputLength = task.inputLength();
+            if (inputLength <= 0L) {
+                return projectedTtftMs;
+            }
+            long hitTokens = Math.max(0L, Math.min(inputLength, task.prefixLength()));
+            long taskWorkMs;
+            try {
+                taskWorkMs =
+                        PrefillPredictionBoundary.predictSingleRequestMs(
+                                evaluator, inputLength, hitTokens);
+            } catch (RuntimeException ignored) {
+                return projectedTtftMs;
+            }
+            foreignWorkMs = saturatingAdd(foreignWorkMs, taskWorkMs);
+            modeledForeignTasks++;
+        }
+        if (modeledForeignTasks < unknownCount) {
+            return projectedTtftMs;
+        }
+        long queuedWorkMs = 0L;
+        if (projectionInputs.queue() != null && projectionInputs.queue().queueScheduling()) {
+            for (GroupPlanner.Item queued : projectionInputs.queue().activeItems()) {
+                if (queued.expiresAtMs() <= planningAtMs) {
+                    continue;
+                }
+                try {
+                    queuedWorkMs =
+                            saturatingAdd(
+                                    queuedWorkMs,
+                                    PrefillPredictionBoundary.predictSingleRequestMs(
+                                            evaluator, queued.seqLen(), queued.hitCache()));
+                } catch (RuntimeException ignored) {
+                    return projectedTtftMs;
+                }
+            }
+        }
+        long knownCommittedMs = work.knownRemainingWorkMsAt(planningAtMs);
+        long precedingWorkMs =
+                saturatingAdd(saturatingAdd(knownCommittedMs, foreignWorkMs), queuedWorkMs);
+        return saturatingAdd(precedingWorkMs, Math.max(0L, projection.incomingPrefillMs()));
     }
 
     private CacheTokenMatch calculateCacheMatch(

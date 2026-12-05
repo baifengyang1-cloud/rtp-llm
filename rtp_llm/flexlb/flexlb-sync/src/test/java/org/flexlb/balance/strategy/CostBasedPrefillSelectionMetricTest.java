@@ -432,6 +432,142 @@ class CostBasedPrefillSelectionMetricTest {
         }
     }
 
+    @Test
+    void foreignMasterTaskRemainsEligibleForCacheAffinityWhenWithinTtftCap() {
+        publish("10.0.0.2", 8080);
+        applyForeignRunningTask("10.0.0.2:8080@0", "peer-master-1", 7_096L, 4_096L);
+
+        var endpoint2 = (PrefillEndpoint) registry.get(RoleType.PREFILL, "10.0.0.2:8080@0");
+        assertTrue(endpoint2.captureRouteProjectionInputs().work().hasUnknownWork());
+
+        RoutingConfig.CacheAffinityConfig affinity = new RoutingConfig.CacheAffinityConfig();
+        affinity.setMaxExtraTtftMs(1_500L);
+        affinity.setMinPrefixHitPercent(5.0);
+        config.getRouter().getRoles().getPrefill().setCacheAffinity(affinity);
+
+        context.getRequest().setRequestId("50001");
+        context.getRequest().setSeqLen(8_000L);
+        context.getRequest().setCacheKeyBlockSize(512L);
+        when(cache.findMatchingEngines(any()))
+                .thenReturn(
+                        new CacheMatchResult(
+                                Map.of(
+                                        "10.0.0.1:8080", HostCacheMatch.local(8),
+                                        "10.0.0.2:8080", HostCacheMatch.local(12)),
+                                CacheMatchSource.LOCAL_SYNC,
+                                0L,
+                                512L));
+
+        try (SelectedRole selected = select()) {
+            assertEquals("10.0.0.2", selected.serverStatus().getServerIp());
+            assertEquals(4_856L, selected.serverStatus().getPrefillTime());
+        }
+        verify(reporter)
+                .reportCacheAffinityDecision(RoleType.PREFILL, "10.0.0.2:8080", "CACHE_LEADER");
+
+        affinity.setMaxExtraTtftMs(500L);
+        context.getRequest().setRequestId("50002");
+        try (SelectedRole selected = select()) {
+            assertEquals("10.0.0.1", selected.serverStatus().getServerIp());
+        }
+        verify(reporter).reportCacheAffinityDecision(RoleType.PREFILL, "10.0.0.1:8080", "OVER_CAP");
+    }
+
+    @Test
+    void minExtraHitTokensRequiresMeaningfulLeadAboveSharedStaticPrefix() {
+        RoutingConfig.CacheAffinityConfig affinity = new RoutingConfig.CacheAffinityConfig();
+        affinity.setMaxExtraTtftMs(1_000L);
+        affinity.setMinPrefixHitPercent(5.0);
+        affinity.setMinExtraHitTokens(1_024L);
+        config.getRouter().getRoles().getPrefill().setCacheAffinity(affinity);
+
+        PrefillCandidateSet smallLead =
+                candidates(new long[] {3_904L, 4_200L}, new long[] {4_096L, 4_608L});
+        assertEquals(
+                0,
+                strategy.selectBestCandidate(
+                        smallLead, 3_904L, RoleType.PREFILL, null, 8_000L, config));
+        verify(reporter)
+                .reportCacheAffinityDecision(RoleType.PREFILL, "10.1.0.1:8080", "LOW_CACHE_HIT");
+
+        PrefillCandidateSet multiTurnLead =
+                candidates(new long[] {3_904L, 4_200L}, new long[] {4_096L, 5_632L});
+        assertEquals(
+                1,
+                strategy.selectBestCandidate(
+                        multiTurnLead, 3_904L, RoleType.PREFILL, null, 8_000L, config));
+        verify(reporter)
+                .reportCacheAffinityDecision(RoleType.PREFILL, "10.1.0.2:8080", "CACHE_LEADER");
+    }
+
+    @Test
+    void maxOutstandingUncachedTokensGuardsCacheLeaderUnderForeignLoad() {
+        publish("10.0.0.2", 8080);
+        applyForeignRunningTask("10.0.0.2:8080@0", "peer-master-2", 7_096L, 4_096L);
+
+        RoutingConfig.CacheAffinityConfig affinity = new RoutingConfig.CacheAffinityConfig();
+        affinity.setMaxExtraTtftMs(5_000L);
+        affinity.setMinPrefixHitPercent(5.0);
+        affinity.setMaxOutstandingUncachedTokens(4_000L);
+        config.getRouter().getRoles().getPrefill().setCacheAffinity(affinity);
+
+        context.getRequest().setRequestId("60001");
+        context.getRequest().setSeqLen(8_000L);
+        context.getRequest().setCacheKeyBlockSize(512L);
+        when(cache.findMatchingEngines(any()))
+                .thenReturn(
+                        new CacheMatchResult(
+                                Map.of(
+                                        "10.0.0.1:8080", HostCacheMatch.local(8),
+                                        "10.0.0.2:8080", HostCacheMatch.local(12)),
+                                CacheMatchSource.LOCAL_SYNC,
+                                0L,
+                                512L));
+
+        try (SelectedRole selected = select()) {
+            assertEquals("10.0.0.1", selected.serverStatus().getServerIp());
+        }
+        verify(reporter)
+                .reportCacheAffinityDecision(
+                        RoleType.PREFILL, "10.0.0.1:8080", "OVER_OUTSTANDING_GUARD");
+
+        affinity.setMaxOutstandingUncachedTokens(5_000L);
+        context.getRequest().setRequestId("60002");
+        try (SelectedRole selected = select()) {
+            assertEquals("10.0.0.2", selected.serverStatus().getServerIp());
+        }
+        verify(reporter)
+                .reportCacheAffinityDecision(RoleType.PREFILL, "10.0.0.2:8080", "CACHE_LEADER");
+    }
+
+    private void applyForeignRunningTask(
+            String logicalIpPort, String requestId, long inputLength, long prefixLength) {
+        var endpoint = (PrefillEndpoint) registry.get(RoleType.PREFILL, logicalIpPort);
+        var status = endpoint.getStatus();
+        var response =
+                StrategyTestSupport.response(
+                        RoleType.PREFILL,
+                        true,
+                        1_000_000L,
+                        1_000_000L,
+                        status.appliedStatusCursor().statusVersion() + 1L);
+        var task = new TaskInfo();
+        task.setRequestId(requestId);
+        task.setPhase(TaskPhase.RUNNING);
+        task.setInputLength(inputLength);
+        task.setPrefixLength(prefixLength);
+        response.setRunningQueryLen(1L);
+        response.setRunningTaskInfo(Map.of(requestId, task));
+        status.lock.lock();
+        try {
+            endpoint.applyPreparedStatus(
+                            status, status.prepareNewStatus(status.freezeStatusResponse(response)))
+                    .run();
+        } finally {
+            status.lock.unlock();
+        }
+    }
+
     private SelectedRole select() {
         PlacementResult<SelectedRole, RoleType> result =
                 strategy.select(context, RoleType.PREFILL, null);
