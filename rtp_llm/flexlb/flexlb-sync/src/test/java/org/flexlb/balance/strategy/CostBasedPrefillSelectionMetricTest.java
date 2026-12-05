@@ -452,8 +452,8 @@ class CostBasedPrefillSelectionMetricTest {
                 .thenReturn(
                         new CacheMatchResult(
                                 Map.of(
-                                        "10.0.0.1:8080", HostCacheMatch.local(8),
-                                        "10.0.0.2:8080", HostCacheMatch.local(12)),
+                                        "10.0.0.1:8080@0", HostCacheMatch.local(8),
+                                        "10.0.0.2:8080@0", HostCacheMatch.local(12)),
                                 CacheMatchSource.LOCAL_SYNC,
                                 0L,
                                 512L));
@@ -518,8 +518,8 @@ class CostBasedPrefillSelectionMetricTest {
                 .thenReturn(
                         new CacheMatchResult(
                                 Map.of(
-                                        "10.0.0.1:8080", HostCacheMatch.local(8),
-                                        "10.0.0.2:8080", HostCacheMatch.local(12)),
+                                        "10.0.0.1:8080@0", HostCacheMatch.local(8),
+                                        "10.0.0.2:8080@0", HostCacheMatch.local(12)),
                                 CacheMatchSource.LOCAL_SYNC,
                                 0L,
                                 512L));
